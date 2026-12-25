@@ -2369,7 +2369,7 @@ function iniciarMedidor(){
 /* Carimbo da versão. Serve para uma coisa só: quando alguém manda um
    diagnóstico, saber EXATAMENTE qual arquivo está rodando. Sem isso já
    perdi duas rodadas achando que era uma versão e era outra. */
-const VERSAO = '6.26 — 19/09 — servidor: codec que todo mundo descomprime, camada leve (simulcast) pra internet fraca, tenta de novo antes de desistir, números no painel/caderninho/diagnóstico';
+const VERSAO = '6.27 — 25/12 — a imagem que ficava ruim agora se renova sozinha (sem sair e entrar); servidor e direto não ficam mais presos na qualidade baixa';
 
 const LIMITE = 6;
 const pares = new Map();
@@ -2651,13 +2651,27 @@ function abrirCanal(par){
              .then(ok=>enviar(par,{t:'telaSfuOk', v:ok}));
     }
     else if(d.t==='telaSfuOk'){ aoTelaSfuOk(par, !!d.v); }
+    else if(d.t==='sfuInfo'){ par.sfuInfo = { video:String(d.video||''), l:Number(d.l)||0, fps:Number(d.fps)||0, inteira:!!d.inteira }; }
+    else if(d.t==='sfuPosso'){
+      if(!par.semSfu) return;
+      par.semSfu = false;
+      if(est.streamTela){ if(SFU.pub) entregarTela(par); else reconsiderarServidor(); }
+    }
+    else if(d.t==='renova'){
+      if(Date.now()-(par.quandoRenovou||0) < 5000) return;
+      par.quandoRenovou = Date.now();
+      zerarAuto(par); par.quandoSaude=0; par.saudeSeguida=0; par.quandoSaudeRede=0; par.saudeRedeSeguida=0; par.sumiu=false;
+      if(par.decDeleFraco && !descompressorDesistiu(par.decDele)) par.decDeleFraco=false;
+      marcar((par.nome||'o amigo')+' pediu imagem nova — recomecei a qualidade do zero');
+      aplicarPerfilVideo(par);
+    }
     else if(d.t==='posso'){ if(Array.isArray(d.v)) par.podeDescomprimir = d.v.map(x=>String(x).slice(0,12)).slice(0,10); }
     else if(d.t==='porque'){
       const v = d.v||{};
       par.porqueDele = { q:String(v.q||'').slice(0,120), l:Number(v.l)||0,
-                         tf:Number(v.tf)||0, alvo:Number(v.alvo)||0 };
+                         tf:Number(v.tf)||0, alvo:Number(v.alvo)||0, f:Number(v.f)||1 };
     }
-    else if(d.t==='quero'){ par.larguraQueQuer=Math.max(240,Math.min(3840,Number(d.v)||0)); aplicarPerfilVideo(par); }
+    else if(d.t==='quero'){ par.larguraQueQuer=Math.max(240,Math.min(3840,Number(d.v)||0)); aplicarPerfilVideo(par); if(est.capturaEm>1) cuidarDaCaptura(); }
     else if(d.t==='dec'){
       par.decDele = String(d.v||'').slice(0,120);
       if(Array.isArray(d.pode)) par.podeDescomprimir = d.pode.map(x=>String(x).slice(0,12)).slice(0,10);
@@ -2697,6 +2711,14 @@ function abrirCanal(par){
       // ele reclamar duas vezes seguidas.
       par.saudeSeguida = (quando - (par.quandoSaude||0) < 12000) ? (par.saudeSeguida||0)+1 : 1;
       par.quandoSaude = quando;
+      /* Travar lá nem sempre é internet: jogo pesado do MEU lado entrega
+         quadro aos trancos e ele vê congelamento do mesmo jeito. Cortar a
+         banda por isso só deixava a imagem feia (caía até 25%) sem
+         devolver quadro nenhum. Agora só conta como rede com pacote perdido. */
+      if((v.p!=null ? v.p>=1 : (par.perda||0)>1) || par.apertado){
+        par.saudeRedeSeguida = (quando-(par.quandoSaudeRede||0) < 12000) ? (par.saudeRedeSeguida||0)+1 : 1;
+        par.quandoSaudeRede = quando;
+      }
       marcar('o amigo avisou que travou lá: '+(v.c|0)+' congelamento(s), '+(v.l|0)+
              ' quadros largados'+(par.saudeSeguida>=2?' [seguido]':''));
     }
@@ -2858,7 +2880,10 @@ function parResponde(par, prazo){
 /* Quanto o navegador deve guardar antes de mostrar. Pouco = resposta
    rápida; muito = imagem lisa. O certo depende do ping, então medimos. */
 function ajustarAmortecedor(par){
-  if(!par || !par.receptorVideo) return;
+  // a folga tem que ir pra faixa que está NA TELA. Assistindo pelo servidor
+  // ela era aplicada na vaga direta, vazia: a imagem de verdade ia sem folga.
+  const receptor = par && (par.telaSfu ? par.receptorSfu : par.receptorVideo);
+  if(!receptor) return;
   /* Zerar o amortecedor não deixa a imagem mais rápida — deixa
      ENGASGADA, e piora quanto maior a resolução. O navegador continua
      precisando de uma folga para montar o quadro; forçando zero ele fica
@@ -2866,11 +2891,11 @@ function ajustarAmortecedor(par){
      recomendação do próprio WebRTC é explícita: não force zero.
      Então "sem atraso" passa a ser o MENOR valor que ainda anda liso. */
   if(cfg.latencia==='minima'){
-    const piso = (par.ping||0) < 40 ? 30 : 50;
+    const piso = ((par.telaSfu ? SFU.pingPuxa : par.ping)||0) < 40 ? 30 : 50;
     if(par.folgaAplicada===piso) return;
     par.folgaAplicada=piso;
-    try{ par.receptorVideo.jitterBufferTarget=piso; }catch{}
-    try{ par.receptorVideo.playoutDelayHint=piso/1000; }catch{}
+    try{ receptor.jitterBufferTarget=piso; }catch{}
+    try{ receptor.playoutDelayHint=piso/1000; }catch{}
     return;
   }
   /* -------------------------------------------------------------------
@@ -2895,14 +2920,15 @@ function ajustarAmortecedor(par){
    * jogar, meio segundo de atraso em troca de imagem lisa é uma troca
    * ótima. Quem precisa reagir na hora tem o modo "sem atraso" acima.
    * ------------------------------------------------------------------ */
-  const ping = par.ping||0;
+  const ping = (par.telaSfu ? SFU.pingPuxa : par.ping)||0;
   const fps = (PERFIS[cfg.qualidade]||PERFIS['1080-60-8']).fps || 60;
   const QUADRO = 1000/fps;
-  const tremor = par.tremorRede||0;
+  const tremor = Math.max(0, Math.min(400, par.tremorRede||0));
   const decodo = par.decDeleFraco ? 25 : 10;
 
   // piso de suavidade: dois quadros + descompressão + tremor medido
-  const liso = 2*QUADRO + decodo + 1.5*tremor;
+  // (nunca menos de 80 ms: abaixo disso qualquer tremor vira solavanco)
+  const liso = Math.max(80, 2*QUADRO + decodo + 1.5*tremor);
   // piso de conserto: uma ida-e-volta inteira, mais a virada do outro lado
   const conserta = ping + QUADRO/2 + 20;
 
@@ -2919,8 +2945,8 @@ function ajustarAmortecedor(par){
      navegador não tem não dá erro: cria um campo solto e segue calado.
      Então "tenta o primeiro, e no catch usa o segundo" nunca chegaria no
      segundo. Quem não tem jitterBufferTarget ficaria sem folga nenhuma. */
-  try{ par.receptorVideo.jitterBufferTarget=seguro; }catch{}
-  try{ par.receptorVideo.playoutDelayHint=seguro/1000; }catch{}
+  try{ receptor.jitterBufferTarget=seguro; }catch{}
+  try{ receptor.playoutDelayHint=seguro/1000; }catch{}
 }
 
 /* ---------------------------------------------------------------------
@@ -3368,6 +3394,14 @@ function abrirMenuDaPessoa(par, ancora){
     aplicarVolume(); pintarVolumes(); pintarBs();
   };
   m.appendChild(bs);
+
+  // o "sai e entra" num clique
+  if(par.temTela){
+    const bn=document.createElement('button');
+    bn.textContent='🔄  Imagem ruim? Renovar';
+    bn.onclick=()=>{ fecharMenuDaPessoa(); renovarImagem(par); };
+    m.appendChild(bn);
+  }
 
   // parar de assistir
   const bt=document.createElement('button');
@@ -4602,11 +4636,11 @@ async function aplicarPerfilVideo(par){
      QUEM MANDA. Quem recebe via o resultado e nenhuma explicação, que é a
      pior combinação possível: dá para ver que está ruim e não dá para
      saber de quem é a vez. São dois números e uma frase; cabem no canal. */
-  const recadoTam = explicacao+'|'+Math.round(p.l/encolher)+'|'+(tetoDaFonte()||0)+'|'+p.fps;
+  const recadoTam = Math.round(a.fator*100)+'|'+explicacao+'|'+Math.round(p.l/encolher)+'|'+(tetoDaFonte()||0)+'|'+p.fps;
   if(canalDe(par) && par.ultimoRecadoTam !== recadoTam){
     par.ultimoRecadoTam = recadoTam;
     enviar(par,{t:'porque', v:{q:explicacao, l:Math.round(p.l/encolher),
-                               tf:tetoDaFonte()||0, alvo:p.fps}});
+                               tf:tetoDaFonte()||0, alvo:p.fps, f:a.fator}});
   }
   // Você pediu fluidez — então é fluidez que o navegador tem que segurar.
   // Aqui ia "balanced", um meio-termo que cedia quadros JUNTO com
@@ -5143,13 +5177,19 @@ async function cuidarDaCaptura(){
   if(est.socorro && est.socorro.degrau > 0) return;
   const faixa = est.streamTela.getVideoTracks()[0];
   if(!faixa || !faixa.applyConstraints) return;
-  const gente = [...pares.values()].filter(x=>x.senderVideo && x.conectado);
-  if(!gente.length) return;
+  const gente = [...pares.values()].filter(x=>x.senderVideo && x.conectado && x.viaSfu!=='sim' && !x.naoAssiste);
+  if(!gente.length && !SFU.pub) return;
 
   const agora = est.capturaEm || 1;
+  /* No servidor vai UMA imagem pra todos, e quem escolhe o tamanho de cada
+     um é ele: captura sempre inteira. E quando alguém abre a janela maior
+     do que estou capturando, volto na hora — antes levava mais de um minuto
+     (e com todos em janela pequena ficava num vaivém de tamanho sem fim). */
+  const inteiraDe = (PERFIS[cfg.qualidade]||PERFIS['1080-60-8']).l;
+  const querMais = !!SFU.pub || gente.some(x=>!x.larguraQueQuer || x.larguraQueQuer > inteiraDe/agora*1.08);
   // quem menos encolhe manda: não dá para capturar menor do que o amigo
   // mais exigente precisa
-  const menorEncolhe = Math.min(...gente.map(x=>x.encolherAtual||1));
+  const menorEncolhe = gente.length ? Math.min(...gente.map(x=>x.encolherAtual||1)) : 1;
   const total = agora * menorEncolhe;
 
   /* Aqui morava um caminho só de ida, achado relendo o código.
@@ -5166,13 +5206,14 @@ async function cuidarDaCaptura(){
   est.capturaFolgada = folgado ? (est.capturaFolgada||0)+1 : 0;
 
   let alvo;
-  if(agora > 1 && est.capturaFolgada >= 60) alvo = 1;   // um minuto de calma: tenta voltar
+  if(SFU.pub)                                alvo = 1;
+  else if(agora > 1 && querMais && folgado)  alvo = 1;   // tem gente querendo mais e a rede deixa: volta
   else if(total >= 2)                        alvo = 2;
   else if(total < 1.4 && agora === 1)         alvo = 1;
   else                                        alvo = agora;
 
   if(alvo === agora){ est.capturaFirme = 0; return; }
-  if((est.capturaFirme = (est.capturaFirme||0)+1) < 30) return;  // 30s de convicção
+  if((est.capturaFirme = (est.capturaFirme||0)+1) < (alvo<agora ? 2 : 30)) return;  // descer pede 30 s de convicção; voltar, não
   est.capturaFirme = 0;
 
   const p = PERFIS[cfg.qualidade]||PERFIS['1080-60-8'];
@@ -5195,6 +5236,9 @@ async function cuidarDaCaptura(){
 
 async function reequilibrarVideo(){
   if(!est.streamTela) return;
+  // a tela que está no servidor também obedece: antes, trocar a qualidade no
+  // meio da transmissão só valia pra quem recebia direto
+  if(SFU.pub) await aplicarPerfilNoSfu();
   for(const par of pares.values()) await aplicarPerfilVideo(par);
 }
 
@@ -5285,7 +5329,28 @@ async function alternarTela(){
  *   quem transmite -> {t:'telaSfu', v:false}                 "esquece o servidor, vai direto"
  * =================================================================== */
 const SFU = { pub:null, puxa:null, relogioPulso:null, falhouEm:0, pausaMs:0, tropecos:[], PULSO_MS:2*60*1000, bytesContados:0, publicando:false,
-              stat:null, parFalso:{ id:'servidor', nome:'servidor' } };
+              stat:null, parFalso:{ id:'servidor', nome:'servidor' },
+              fila:Promise.resolve(), bytesSobra:0, pingPuxa:0, perfilAplicado:'',
+              renova:{ quando:0, espera:8000, falhas:0, fazendo:false, boaDesde:0 },
+              esforco:{ degrau:0, ruim:0, bom:0, quando:0, antes:0, provando:0, desisti:0 } };
+
+/* A cópia leve: metade do lado, na MESMA taxa de quadros. Antes era ÷2,5
+   a 30 fps — cair nela era perder nitidez e fluidez de uma vez só. */
+const CAMADA_LEVE = { div:2, bps:1800000 };
+
+/* ---------------------------------------------------------------------
+ * UMA CONVERSA DE CADA VEZ COM O SERVIDOR
+ * ---------------------------------------------------------------------
+ * Puxar, soltar e renovar mexem na MESMA conexão. Dois pedidos juntos
+ * (duas pessoas transmitindo, ou voltar pra aba no meio de uma troca) se
+ * atropelavam na renegociação: um deles falhava, e quem falhava ficava
+ * no direto até sair da call. Agora fazem fila.
+ * ------------------------------------------------------------------ */
+function sfuNaFila(fn){
+  const vez = SFU.fila.then(fn, fn);
+  SFU.fila = vez.catch(()=>{});
+  return vez;
+}
 
 /* Com UM amigo assistindo o direto entrega a mesma coisa (o upload cabe
    inteiro nele) e não gasta um byte de servidor. O servidor só compensa
@@ -5310,6 +5375,7 @@ async function sfuPedir(metodo, rota, corpo){
     method:metodo,
     headers:{ 'Authorization':'Bearer '+ponte.token, 'Content-Type':'application/json' },
     body: corpo ? JSON.stringify(corpo) : undefined,
+    signal: AbortSignal.timeout(12000),       // pedido pendurado não pode segurar a fila pra sempre
   });
   const j = await r.json().catch(()=>({}));
   if(!r.ok || j.erro || j.errorCode){
@@ -5356,12 +5422,12 @@ async function publicarTelaNoSfu(stream){
   const pub = { id:'', pc, video:'tela-'+idAleatorio(8), audio: a ? 'som-'+idAleatorio(8) : null, tv:null, ta:null };
   try{
     /* Duas camadas (simulcast): "a" é a tela inteira; "b" é uma cópia
-       pequena (÷2,5, 1,2 Mbps, 30 fps) pra quem está com a internet
+       pequena (CAMADA_LEVE) pra quem está com a internet
        apertada — o servidor troca sozinho pra "b" quando a de alguém
        não dá conta, em vez de deixar a imagem travar. */
     pub.tv = pc.addTransceiver(v, {direction:'sendonly', sendEncodings:[
       {rid:'a', scaleResolutionDownBy:1},
-      {rid:'b', scaleResolutionDownBy:2.5, maxBitrate:1200000, maxFramerate:30},
+      {rid:'b', scaleResolutionDownBy:CAMADA_LEVE.div, maxBitrate:CAMADA_LEVE.bps},
     ]});
     if(a) pub.ta = pc.addTransceiver(a, {direction:'sendonly'});
     /* No direto cada dupla negocia o codec; aqui NÃO: eu comprimo uma
@@ -5381,9 +5447,12 @@ async function publicarTelaNoSfu(stream){
       mbps: +(perfil.mbps + 0.2).toFixed(1),     // o porteiro conta a banda por esse número
     });
     if(!r.sessionDescription) throw new Error('servidor não respondeu a oferta');
-    await pc.setRemoteDescription(r.sessionDescription);
+    /* O mesmo empurrão do direto (começar alto + soltar o sondador): sem
+       isto a subida nascia em 300 kbps e a sonda parava em 5 Mbps. */
+    await pc.setRemoteDescription({ type:r.sessionDescription.type, sdp:melhorarVideo(r.sessionDescription.sdp) });
     await esperarConectar(pc, 8000);
-    SFU.pub = pub;
+    SFU.pub = pub; SFU.perfilAplicado = '';
+    Object.assign(SFU.esforco, { degrau:0, ruim:0, bom:0, quando:Date.now(), antes:0, provando:0, desisti:0 });
     await aplicarPerfilNoSfu();
     setTimeout(()=>{ if(SFU.pub===pub) aplicarPerfilNoSfu(); }, 5000);   // a captura pode revelar o tamanho real depois
     pc.onconnectionstatechange = ()=>{
@@ -5402,22 +5471,53 @@ async function publicarTelaNoSfu(stream){
     return null;
   }
 }
+const ENCOLHE_NO_SFU = [1, 1.25, 1.5];
 async function aplicarPerfilNoSfu(){
   const pub = SFU.pub; if(!pub || !pub.tv) return;
   const perfil = perfilReal();
-  try{
+  const encolhe = ENCOLHE_NO_SFU[SFU.esforco.degrau]||1;
+  const nitidez = cfg.prioridade==='nitidez';
+  const assinatura = [perfil.l,perfil.a,perfil.fps,perfil.mbps,encolhe,nitidez].join('|');
+  if(SFU.perfilAplicado===assinatura) return;      // mexer no compressor custa um soluço
+  SFU.perfilAplicado = assinatura;
+  const escrever = async (comModo)=>{
     const prm = pub.tv.sender.getParameters();
     if(!prm.encodings || !prm.encodings.length) prm.encodings=[{}];
     for(const e of prm.encodings){
-      if(e.rid==='b'){ e.scaleResolutionDownBy=2.5; e.maxBitrate=1200000; e.maxFramerate=Math.min(30, perfil.fps); e.active=true; continue; }
-      e.maxBitrate = Math.round(perfil.mbps*1e6);
+      /* Sem dizer nada, o Chrome liga três camadas de TEMPO quando há
+         simulcast — e aí o servidor pode cortar 60 pra 30 ou 15 quadros. */
+      if(comModo) e.scalabilityMode = 'L1T1'; else delete e.scalabilityMode;
       e.maxFramerate = perfil.fps;
-      e.scaleResolutionDownBy = 1;
+      if(e.rid==='b'){ e.scaleResolutionDownBy=CAMADA_LEVE.div*encolhe; e.maxBitrate=Math.min(CAMADA_LEVE.bps, Math.round(perfil.mbps*1e6/3)); e.active=true; continue; }
+      e.maxBitrate = Math.round(perfil.mbps*1e6/(encolhe>1 ? encolhe : 1));
+      e.scaleResolutionDownBy = encolhe;
     }
-    prm.degradationPreference = 'maintain-framerate';
+    prm.degradationPreference = nitidez ? 'maintain-resolution' : 'maintain-framerate';
     await pub.tv.sender.setParameters(prm);
-  }catch(e){ console.warn('perfil no servidor', e); }
+  };
+  try{ await escrever(true); }
+  catch{ try{ await escrever(false); }catch(e){ SFU.perfilAplicado=''; console.warn('perfil no servidor', e); } }
   try{ if(pub.ta) await bitrateAudio(pub.ta.sender, 128000); }catch{}
+}
+/* O compressor não acompanha a captura (PC ocupado com o jogo)? Encolhe um
+   passo e CONFERE se ajudou — se não ajudou, desfaz e para de insistir. No
+   direto já existia; pelo servidor ninguém olhava. */
+async function cuidarDoEsforcoNoSfu(){
+  const st = SFU.stat, E = SFU.esforco; if(!SFU.pub || !st || !st.fonte || cfg.prioridade==='nitidez' || !cfg.auto) return;
+  const fonte = Math.round(st.fonte.framesPerSecond||0), sai = st.fpsComprimido||0, agora = Date.now();
+  if(fonte<20 || !st.inteira) { E.ruim=0; return; }
+  E.ruim = sai < fonte*0.75 ? E.ruim+1 : 0;
+  E.bom  = sai > fonte*0.92 ? E.bom+1 : 0;
+  const mudar = async (d, txt)=>{ E.degrau=d; E.quando=agora; E.ruim=0; E.bom=0; marcar(txt); await aplicarPerfilNoSfu(); };
+  if(E.provando && agora-E.provando > 10000){
+    E.provando = 0;
+    if(sai < E.antes*1.1){ E.desisti = agora; return mudar(Math.max(0,E.degrau-1), 'servidor: encolher não devolveu quadros — desfiz'); }
+  }
+  if(E.ruim>=8 && agora-E.quando>12000 && E.degrau<ENCOLHE_NO_SFU.length-1 && agora-E.desisti>180000){
+    E.antes = sai; E.provando = agora;
+    return mudar(E.degrau+1, 'servidor: o compressor só dá '+sai+' de '+fonte+' quadros — imagem um pouco menor');
+  }
+  if(E.bom>=45 && E.degrau>0 && agora-E.quando>60000) return mudar(E.degrau-1, 'servidor: sobrou fôlego — imagem maior de novo');
 }
 /* a conexão com o servidor caiu no meio da transmissão: tenta subir de
    novo (uma vez, 1 s depois); se não der, quem estava lá recebe direto */
@@ -5509,7 +5609,7 @@ async function entregarTela(par){
       enviar(par,{t:'telaSfu', v:false});
       entregarDireto(par).catch(()=>{});
       marcar((par.nome||'o amigo')+' não respondeu sobre o servidor — mandando direto');
-    }, 8000);
+    }, 15000);
     return;
   }
   await entregarDireto(par);
@@ -5518,6 +5618,7 @@ async function entregarDireto(par){
   const s = est.streamTela; if(!s) return;
   const v = s.getVideoTracks()[0], a = s.getAudioTracks()[0];
   if(!par.senderVideo) throw new Error('sem vaga de vídeo negociada');
+  zerarAuto(par); par.quandoSaudeRede=0; par.saudeRedeSeguida=0;   // caminho novo: não herda o castigo do antigo
   await par.senderVideo.replaceTrack(v);
   if(a && par.senderTelaAudio){
     await par.senderTelaAudio.replaceTrack(a);
@@ -5549,35 +5650,51 @@ async function aoTelaSfuOk(par, ok){
 }
 
 /* ---- quem ASSISTE: puxa do servidor ---- */
-async function puxarTelaDoSfu(par, d){
-  if(!sfuDisponivel()) return false;
-  if(par.telaSfu && par.telaSfu.sessao===d.sessao && par.telaSfu.video===d.video) return true;   // já estou puxando essa
-  if(par.telaSfu) await soltarTelaDoSfu(par);
-  try{
-    if(!SFU.puxa){
-      const pc = sfuNovoPc();
-      const S = { id:'', pc, donos:new Map() };
-      pc.ontrack = (ev)=>{
-        const dono = S.donos.get(ev.transceiver && ev.transceiver.mid);
-        if(!dono) return;
-        receberFaixaDoSfu(dono.par, ev.track, dono.ehAudio);
-      };
-      pc.onconnectionstatechange = ()=>{
-        if(SFU.puxa!==S) return;
-        if(pc.connectionState==='failed' || pc.connectionState==='closed'){
-          sfuFalhou(new Error('caiu ('+pc.connectionState+')'), 'assistindo');
-          const quem = [...pares.values()].filter(p=>p.telaSfu).map(p=>({ par:p, d:{ sessao:p.telaSfu.sessao, video:p.telaSfu.video, audio:p.telaSfu.audio } }));
-          SFU.puxa = null; try{ pc.close(); }catch{}
-          quem.forEach(q=>desfazerTelaDoSfu(q.par));
-          pararPulso(); SFU.bytesContados = 0;
-          retomarPuxada(quem);
-        }
-      };
-      const sess = await sfuPedir('POST', '/sessao');
-      S.id = sess.sessionId;
-      SFU.puxa = S;
+function novaPuxada(sessionId, pc){
+  const S = { id:sessionId, pc, donos:new Map(), chegou:new Map(), emTeste:false };
+  pc.ontrack = (ev)=>{
+    const mid = ev.transceiver && ev.transceiver.mid;
+    S.chegou.set(mid, ev);
+    const dono = S.donos.get(mid);
+    if(!dono || S.emTeste) return;
+    receberFaixaDoSfu(dono.par, ev.track, dono.ehAudio, ev.receiver);
+  };
+  pc.onconnectionstatechange = ()=>{
+    if(SFU.puxa!==S) return;
+    if(pc.connectionState==='failed' || pc.connectionState==='closed'){
+      sfuFalhou(new Error('caiu ('+pc.connectionState+')'), 'assistindo');
+      const quem = [...pares.values()].filter(p=>p.telaSfu).map(p=>({ par:p, d:{ sessao:p.telaSfu.sessao, video:p.telaSfu.video, audio:p.telaSfu.audio } }));
+      SFU.puxa = null; try{ pc.close(); }catch{}
+      quem.forEach(q=>desfazerTelaDoSfu(q.par));
+      pararPulso(); SFU.bytesContados = 0;
+      retomarPuxada(quem);
     }
-    par.telaSfu = { sessao:d.sessao, video:d.video, audio:d.audio, mids:[], midVideo:null, midAudio:null, videoSolto:false };
+  };
+  return S;
+}
+async function abrirPuxada(){
+  const pc = sfuNovoPc();
+  try{ const sess = await sfuPedir('POST', '/sessao'); return novaPuxada(sess.sessionId, pc); }
+  catch(e){ try{ pc.close(); }catch{} throw e; }
+}
+function puxarTelaDoSfu(par, d){
+  if(!sfuDisponivel()) return Promise.resolve(false);
+  if(par.telaSfu && par.telaSfu.sessao===d.sessao && par.telaSfu.video===d.video) return Promise.resolve(true);   // já estou puxando essa
+  par.querSfu = d;
+  return sfuNaFila(()=>puxarAgora(par, d));
+}
+async function puxarAgora(par, d){
+  // enquanto esperava a vez, ele parou, saiu, ou mandou "vai direto"
+  if(par.querSfu!==d || pares.get(par.id)!==par) return false;
+  if(par.telaSfu){
+    if(par.telaSfu.sessao===d.sessao && par.telaSfu.video===d.video) return true;
+    const velha = par.telaSfu; desfazerTelaDoSfu(par); par.querSfu = d; await fecharNoSfu(velha, true);
+  }
+  const t = { sessao:d.sessao, video:d.video, audio:d.audio, mids:[], midVideo:null, midAudio:null, videoSolto:false, larguraMax:0, ruimDesde:0 };
+  try{
+    if(!SFU.puxa) SFU.puxa = await abrirPuxada();
+    if(par.querSfu!==d) return false;
+    par.telaSfu = t;
     const nomes = [{nome:d.video, ehAudio:false}];
     if(d.audio) nomes.push({nome:d.audio, ehAudio:true});
     await pedirFaixasDoSfu(par, nomes);
@@ -5585,42 +5702,66 @@ async function puxarTelaDoSfu(par, d){
     ligarPulso();
     return true;
   }catch(e){
-    if(!e.cancelado) sfuFalhou(e, 'puxar');
-    desfazerTelaDoSfu(par);
+    if(!e.cancelado){ sfuFalhou(e, 'puxar'); pedirVoltaAoServidor(par); }
+    if(par.telaSfu===t) desfazerTelaDoSfu(par);
     return false;
   }
 }
-/* pede ao servidor faixas de UMA sessão (a do amigo) e anota os mids */
-async function pedirFaixasDoSfu(par, nomes){
-  const S = SFU.puxa, t = par.telaSfu;
-  if(!S || !t) throw new Error('sem sessão');
+/* Falhou uma vez não é "não consegue nunca": antes, um tropeço de rede
+   deixava a pessoa no direto até sair da call (e dividia o upload de quem
+   transmite). Agora ela avisa quando puder tentar de novo. */
+function pedirVoltaAoServidor(par){
+  clearTimeout(par.relogioVoltaSfu);
+  const n = par.voltasSfu = (par.voltasSfu||0)+1;
+  const ms = Math.max(SFU.pausaMs+2000, Math.min(600000, 20000*Math.pow(2,n-1)));
+  par.relogioVoltaSfu = setTimeout(()=>{
+    if(pares.get(par.id)!==par || par.telaSfu || !canalDe(par)) return;
+    if(sfuDisponivel()) enviar(par,{t:'sfuPosso'}); 
+  }, ms);
+}
+/* pede ao servidor faixas de UMA sessão (a do amigo), na conexão S. Só
+   anota os donos; quem chama decide o que fazer com os mids. */
+async function pedirNaPuxada(S, par, t, nomes, aindaVale){
   const r = await sfuPedir('POST', '/sessao/'+S.id+'/faixas', { tracks: nomes.map(n=>Object.assign(
     {location:'remote', sessionId:t.sessao, trackName:n.nome},
     // vídeo: quero a camada inteira ("a"); se a minha internet não der, o servidor desce pra "b" sozinho
     n.ehAudio ? {} : { simulcast:{ preferredRid:'a', priorityOrdering:'asciibetical', ridNotAvailable:'asciibetical' } })) });
   const faixas = (r.tracks||[]).filter(x=>x.mid && !x.errorCode);
-  if(!faixas.length) throw new Error((r.tracks||[]).map(x=>x.errorDescription||x.errorCode).filter(Boolean).join(' · ') || 'servidor não achou a tela');
-  if(par.telaSfu!==t || SFU.puxa!==S){
-    // enquanto o pedido viajava, o amigo mandou "vai direto": devolve o que veio
-    try{ await sfuPedir('PUT', '/sessao/'+S.id+'/fechar', { tracks:faixas.map(x=>({mid:x.mid})), force:true }); }catch{}
-    const e = new Error('cancelado'); e.cancelado = true; throw e;
-  }
-  faixas.forEach(x=>{
-    const ehAudio = !!(nomes.find(n=>n.nome===x.trackName)||{}).ehAudio;
-    S.donos.set(x.mid, {par, ehAudio});
-    t.mids.push(x.mid);
-    if(ehAudio) t.midAudio = x.mid; else { t.midVideo = x.mid; t.videoSolto = false; }
-  });
+  const vale = aindaVale();
+  if(vale) faixas.forEach(x=>{ x.ehAudio = !!(nomes.find(n=>n.nome===x.trackName)||{}).ehAudio; S.donos.set(x.mid, {par, ehAudio:x.ehAudio}); });
+  /* A renegociação se completa SEMPRE, mesmo desistindo: pela metade ela
+     travava o próximo pedido nesta mesma conexão. */
   if(r.requiresImmediateRenegotiation && r.sessionDescription){
     await S.pc.setRemoteDescription(r.sessionDescription);
     const resp = await S.pc.createAnswer();
     await S.pc.setLocalDescription(resp);
     await sfuPedir('PUT', '/sessao/'+S.id+'/renegociar', { sessionDescription:{ type:'answer', sdp:resp.sdp } });
   }
+  if(!vale || !aindaVale()){
+    faixas.forEach(x=>S.donos.delete(x.mid));
+    try{ await sfuPedir('PUT', '/sessao/'+S.id+'/fechar', { tracks:faixas.map(x=>({mid:x.mid})), force:true }); }catch{}
+    const e = new Error('cancelado'); e.cancelado = true; throw e;
+  }
+  if(!faixas.length) throw new Error((r.tracks||[]).map(x=>x.errorDescription||x.errorCode).filter(Boolean).join(' · ') || 'servidor não achou a tela');
+  return faixas;
+}
+async function pedirFaixasDoSfu(par, nomes){
+  const S = SFU.puxa, t = par.telaSfu;
+  if(!S || !t) throw new Error('sem sessão');
+  const faixas = await pedirNaPuxada(S, par, t, nomes, ()=>par.telaSfu===t && SFU.puxa===S);
+  if(nomes.some(n=>!n.ehAudio) && !faixas.some(x=>!x.ehAudio)) throw new Error('servidor não achou a imagem');
+  anotarMids(t, faixas);
+}
+function anotarMids(t, faixas){
+  faixas.forEach(x=>{
+    t.mids.push(x.mid);
+    if(x.ehAudio) t.midAudio = x.mid; else { t.midVideo = x.mid; t.videoSolto = false; }
+  });
 }
 /* fora da aba (ou "parar de assistir"): solta SÓ o vídeo — o som do jogo
    continua, e o servidor para de mandar os 8 Mbps de imagem à toa */
-async function soltarVideoDoSfu(par){
+function soltarVideoDoSfu(par){ return sfuNaFila(()=>soltarVideoAgora(par)); }
+async function soltarVideoAgora(par){
   const t = par.telaSfu, S = SFU.puxa;
   if(!t || !S || !t.midVideo || t.videoSolto) return;
   const mid = t.midVideo;
@@ -5632,11 +5773,178 @@ async function soltarVideoDoSfu(par){
   marcar('soltei o vídeo de '+(par.nome||'o amigo')+' no servidor (fora da aba); o som continua');
   try{ await sfuPedir('PUT', '/sessao/'+S.id+'/fechar', { tracks:[{mid}], force:true }); }catch(e){ console.warn('soltar vídeo', e); }
 }
-async function puxarVideoDoSfu(par){
+function puxarVideoDoSfu(par, tentativa){ return sfuNaFila(()=>puxarVideoAgora(par, tentativa||0)); }
+async function puxarVideoAgora(par, tentativa){
   const t = par.telaSfu;
   if(!t || !t.videoSolto || !SFU.puxa || par.naoQueroVer) return;
   try{ await pedirFaixasDoSfu(par, [{nome:t.video, ehAudio:false}]); marcar('voltei a puxar o vídeo de '+(par.nome||'o amigo')+' do servidor'); }
-  catch(e){ marcar('não consegui voltar a puxar o vídeo: '+e.message); }
+  catch(e){
+    marcar('não consegui voltar a puxar o vídeo: '+e.message);
+    if(par.telaSfu!==t) return;
+    // antes parava aqui: a imagem só voltava saindo e entrando na call
+    if(tentativa<3){ setTimeout(()=>puxarVideoDoSfu(par, tentativa+1), [1500,4000,8000][tentativa]); return; }
+    desfazerTelaDoSfu(par); enviar(par,{t:'telaSfuOk', v:false}); pedirVoltaAoServidor(par);
+    await fecharNoSfu(t);
+  }
+}
+
+/* ---------------------------------------------------------------------
+ * RENOVAR A IMAGEM — o "sai e entra", sem sair
+ * ---------------------------------------------------------------------
+ * O pessoal descobriu sozinho: a imagem ficava feia, a pessoa saía da
+ * call, entrava de novo e voltava perfeita. Quem transmitia não tinha
+ * mudado nada.
+ *
+ * O servidor escolhe a camada de cada um pela internet que ele ESTIMA. Um
+ * soluço derruba pra camada leve; e aí, mandando só um fiapo, ele não tem
+ * como descobrir que a internet voltou — a estimativa fica baixa porque
+ * ele manda pouco, e ele manda pouco porque a estimativa é baixa. É a
+ * mesma ratoeira do sondador, só que do lado de lá. Sessão nova começa a
+ * conta do zero, e é por isso que reentrar resolvia.
+ *
+ * Então faço isso por baixo: abro uma sessão nova AO LADO da atual, espero
+ * a imagem boa chegar nela e só então troco. Se a de lado também não
+ * melhorar, a próxima tentativa solta a antiga antes (as duas juntas pedem
+ * o dobro de internet). E a espera cresce a cada tentativa, pra quem está
+ * com internet ruim DE VERDADE não ficar numa troca sem fim.
+ * ------------------------------------------------------------------ */
+async function quadrosPorMid(S){
+  const rel = await S.pc.getStats().catch(()=>null), m = new Map();
+  if(rel) rel.forEach(x=>{ if(x.type==='inbound-rtp' && x.kind==='video' && x.mid!=null) m.set(String(x.mid), x); });
+  return m;
+}
+function renovarPuxada(porque, forcar){
+  const R = SFU.renova;
+  if(R.fazendo) return Promise.resolve(false);
+  R.fazendo = true;
+  return sfuNaFila(()=>renovarAgora(porque, forcar)).catch(e=>{ marcar('não consegui renovar a imagem: '+e.message); return false; })
+    .finally(()=>{ R.fazendo=false; R.quando=Date.now(); R.boaDesde=0; });
+}
+async function renovarAgora(porque, forcar){
+  const R = SFU.renova, V = SFU.puxa;
+  if(!V || !sfuDisponivel()) return false;
+  const quem = [...pares.values()].filter(p=>p.telaSfu).map(p=>({ par:p, t:p.telaSfu, larg:(p.evSfu&&p.evSfu.frameWidth)||0, faixas:[] }));
+  if(!quem.length) return false;
+  const limpa = forcar || R.falhas>0;       // solta a antiga antes de pedir a nova
+  R.espera = Math.min(180000, R.espera*2.5);
+  marcar('renovando a imagem ('+porque+')'+(limpa?' — soltando a antiga antes':''));
+  const N = await abrirPuxada(); N.emTeste = true;
+  let trocou = false;
+  try{
+    if(limpa){
+      const mids = quem.map(q=>q.t.midVideo).filter(Boolean).map(mid=>({mid}));
+      if(mids.length) await sfuPedir('PUT', '/sessao/'+V.id+'/fechar', { tracks:mids, force:true }).catch(()=>{});
+    }
+    for(const q of quem){
+      const nomes = [];
+      if(!q.t.videoSolto && !q.par.naoQueroVer) nomes.push({nome:q.t.video, ehAudio:false});
+      if(q.t.audio) nomes.push({nome:q.t.audio, ehAudio:true});
+      if(!nomes.length) continue;
+      try{ q.faixas = await pedirNaPuxada(N, q.par, q.t, nomes, ()=>q.par.telaSfu===q.t && SFU.puxa===V); }
+      catch(e){ if(!e.cancelado) throw e; }
+    }
+    // espera a imagem chegar DE VERDADE na sessão nova (e maior que a de agora)
+    const fim = Date.now()+8000; let chegou = false;
+    const videos = quem.map(q=>({ q, f:q.faixas.find(x=>!x.ehAudio) })).filter(x=>x.f);
+    if(!videos.length && !quem.some(q=>q.faixas.length)) throw new Error('nada pra trocar');
+    while(Date.now()<fim){
+      const m = await quadrosPorMid(N);
+      const vivos2 = videos.every(({f})=>{ const e=m.get(String(f.mid)); return e && (e.framesDecoded||0)>=3; });
+      const melhor = limpa || !videos.length || videos.some(({q,f})=>{ const e=m.get(String(f.mid)); const larg=(e&&e.frameWidth)||0;
+        return q.ruimFps ? larg>=q.larg : larg > q.larg*1.2; });
+      if(vivos2 && (melhor || /quadros/.test(porque))){ chegou=true; break; }
+      if(SFU.puxa!==V) throw new Error('a conexão mudou no meio');
+      await new Promise(r=>setTimeout(r,250));
+    }
+    if(!chegou){ R.falhas++; throw new Error(limpa ? 'a sessão nova não trouxe imagem' : 'a sessão nova veio igual — na próxima solto a antiga antes'); }
+    const velhos = await bytesRecebidosDoSfu();
+    if(SFU.puxa!==V) throw new Error('a conexão mudou no meio');
+    // ---- a troca: tudo de uma vez, sem esperar nada no meio
+    SFU.bytesSobra += Math.max(0, velhos - SFU.bytesContados); SFU.bytesContados = 0;
+    SFU.puxa = N; N.emTeste = false; trocou = true;
+    for(const q of quem){
+      if(q.par.telaSfu!==q.t){ q.faixas.forEach(x=>N.donos.delete(x.mid)); continue; }
+      const soltoAntes = q.t.videoSolto;
+      q.t.mids=[]; q.t.midVideo=null; q.t.midAudio=null; q.t.ruimDesde=0;
+      anotarMids(q.t, q.faixas); if(soltoAntes) q.t.videoSolto = true;
+      for(const x of q.faixas){ const ev = N.chegou.get(x.mid); if(ev) receberFaixaDoSfu(q.par, ev.track, x.ehAudio, ev.receiver, true); }
+    }
+    marcar('imagem renovada pelo servidor');
+    R.falhas = 0;
+    return true;
+  }finally{
+    const some = trocou ? V : N;
+    const lixo = [...some.donos.keys()].map(mid=>({mid}));
+    try{ some.donos.clear(); some.pc.close(); }catch{}
+    if(lixo.length) sfuPedir('PUT', '/sessao/'+some.id+'/fechar', { tracks:lixo, force:true }).catch(()=>{});
+    if(!trocou && limpa && SFU.puxa===V){
+      // já tinha soltado a antiga e a nova não veio: puxa de novo na de antes
+      for(const q of quem) if(q.par.telaSfu===q.t && !q.t.videoSolto){
+        q.t.mids = q.t.mids.filter(m=>m!==q.t.midVideo); q.t.midVideo=null; q.t.videoSolto=true;
+        puxarVideoDoSfu(q.par);
+      }
+    }
+  }
+}
+/* olha a imagem que chega do servidor e decide se está presa no ruim */
+function vigiarImagemDoSfu(){
+  if(!SFU.puxa || document.hidden) return;
+  const R = SFU.renova, agora = Date.now();
+  let motivo = '', algumRuim = false, algum = false;
+  pares.forEach(par=>{
+    const t = par.telaSfu, ev = par.evSfu;
+    if(!t || !ev || t.videoSolto || par.naoQueroVer) return;
+    algum = true;
+    const ant = t.antes; t.antes = { q:ev.framesDecoded||0, p:ev.packetsLost||0, r:ev.packetsReceived||0, ts:ev.timestamp };
+    const larg = ev.frameWidth||0; if(larg>t.larguraMax) t.larguraMax = larg;
+    if(!ant || ev.timestamp<=ant.ts || (ev.framesDecoded||0)<ant.q) return;
+    const dt = (ev.timestamp-ant.ts)/1000, fps = ((ev.framesDecoded||0)-ant.q)/dt;
+    const dp = Math.max(0,(ev.packetsLost||0)-ant.p), dr = Math.max(0,(ev.packetsReceived||0)-ant.r);
+    const perda = dp+dr ? dp/(dp+dr)*100 : 0;
+    const info = par.sfuInfo && par.sfuInfo.video===t.video ? par.sfuInfo : null;
+    const raz = larg / ((info && info.l) || t.larguraMax || 1);
+    // sem o aviso de quem transmite (site antigo), só acredito nas proporções exatas da camada leve
+    const pequena = larg>0 && (info ? info.inteira && raz<0.7 : Math.abs(raz-0.4)<0.03 || Math.abs(raz-0.5)<0.03);
+    const travada = !!(info && info.inteira && info.fps>=20 && fps < info.fps*0.6);
+    if(!pequena && !travada){ t.ruimDesde=0; return; }
+    algumRuim = true;
+    if(!t.ruimDesde) t.ruimDesde = agora;
+    // perdendo pacote AGORA a internet ainda está ruim: dá mais tempo a ela
+    if(agora-t.ruimDesde >= (perda>3 ? 25000 : 7000))
+      motivo = pequena ? 'chegando '+larg+'px em vez de '+((info&&info.l)||t.larguraMax) : 'chegando '+Math.round(fps)+' de '+info.fps+' quadros';
+  });
+  if(!algum) return;
+  if(algumRuim) R.boaDesde = 0;
+  else{
+    if(!R.boaDesde) R.boaDesde = agora;
+    if(agora-R.boaDesde > 60000){ R.espera = 8000; R.falhas = 0; }
+  }
+  if(motivo && !R.fazendo && agora-R.quando >= R.espera) renovarPuxada(motivo);
+}
+/* O mesmo no caminho direto. Lá quem aperta é o ajuste automático de quem
+   transmite, e o castigo grudava: se aqui a rede está limpa há 20 s e ele
+   continua segurando, peço pra recomeçar a conta. */
+function vigiarImagemDireta(par, perdaAqui){
+  const pd = par.porqueDele;
+  if(!pd || par.telaSfu || !par.temTela || par.naoQueroVer || document.hidden){ par.presoDesde=0; return; }
+  const segurando = /pouca banda|sem fôlego|em software|saiu da aba/.test(pd.q) || (pd.f>0 && pd.f<0.99);
+  if(!segurando || perdaAqui>1){ par.presoDesde=0; return; }
+  const agora = Date.now();
+  if(!par.presoDesde) par.presoDesde = agora;
+  const espera = par.esperaRenova||20000;
+  if(agora-par.presoDesde < 20000 || agora-(par.pediRenova||0) < espera) return;
+  par.pediRenova = agora; par.presoDesde = 0; par.esperaRenova = Math.min(240000, espera*2);
+  enviar(par,{t:'renova'}); marcar('pedi pra '+(par.nome||'o amigo')+' recomeçar a qualidade: '+pd.q+(pd.f<0.99?' ('+Math.round(pd.f*100)+'%)':''));
+}
+/* o botão do menu */
+async function renovarImagem(par){
+  if(par.telaSfu && !par.telaSfu.videoSolto){
+    recado('Renovando a imagem…','');
+    const ok = await renovarPuxada('você pediu', true);
+    recado(ok ? 'Imagem renovada.' : 'Não consegui renovar agora — tente de novo em alguns segundos.', ok?'ok':'mal');
+    return;
+  }
+  enviar(par,{t:'renova'}); recado('Pedi uma imagem nova pra '+(par.nome||'seu amigo')+'.','ok');
 }
 /* a conexão de quem assiste caiu: puxa de novo (1 s depois); se não der, pede direto */
 async function retomarPuxada(quem){
@@ -5648,7 +5956,7 @@ async function retomarPuxada(quem){
     else enviar(q.par,{t:'telaSfuOk', v:false});
   }
 }
-function receberFaixaDoSfu(par, faixa, ehAudio){
+function receberFaixaDoSfu(par, faixa, ehAudio, receptor, troca){
   if(pares.get(par.id)!==par || !par.telaSfu) return;
   if(ehAudio){
     if(!par.audioTela){
@@ -5667,9 +5975,16 @@ function receberFaixaDoSfu(par, faixa, ehAudio){
     return;
   }
   clearTimeout(par.relogioSumir); clearTimeout(par.relogioVazio);
-  par.fluxo = new MediaStream([faixa]);
+  par.receptorSfu = receptor || null; par.folgaAplicada = null; par.antesTremor = null;
+  if(troca && par.fluxo && par.fluxo!==par.fluxoP2P){
+    // renovação: troca a faixa DENTRO do mesmo fluxo — o <video> não pisca
+    par.fluxo.getVideoTracks().forEach(f=>par.fluxo.removeTrack(f)); par.fluxo.addTrack(faixa);
+  }else par.fluxo = new MediaStream([faixa]);
   par.faixaVideo = faixa;
   par.temTela = true;
+  par.congAntes = 0; par.largAntes = 0; par.perdAntes = null;
+  if(par.telaSfu) par.telaSfu.antes = null;
+  ajustarAmortecedor(par);
   par.quadrosAntes = 0; par.quandoQuadro = Date.now(); par.evSfu = null;   // contagem nova: a imagem agora vem do servidor
   mostrarTela(par);
   faixa.addEventListener('ended', ()=>{ if(par.faixaVideo===faixa){ par.temTela=false; tirarQuadro('p-'+par.id); pintarGente(); } });
@@ -5686,16 +6001,20 @@ function receberFaixaDoSfu(par, faixa, ehAudio){
   }, 4000);
 }
 /* solta as faixas no servidor e volta a vaga direta ao lugar */
-async function soltarTelaDoSfu(par){
-  const t = par.telaSfu; if(!t) return;
+function soltarTelaDoSfu(par){
+  par.querSfu = null;                         // vale também pra quem ainda está na fila
+  const t = par.telaSfu; if(!t) return Promise.resolve();
   desfazerTelaDoSfu(par);
+  return sfuNaFila(()=>fecharNoSfu(t));
+}
+async function fecharNoSfu(t, vouPuxarOutra){
   const S = SFU.puxa; if(!S) return;
-  try{ await sfuPedir('PUT', '/sessao/'+S.id+'/fechar', { tracks:t.mids.map(m=>({mid:m})), force:true }); }catch{}
-  if(![...pares.values()].some(p=>p.telaSfu)){
+  if(t.mids.length) try{ await sfuPedir('PUT', '/sessao/'+S.id+'/fechar', { tracks:t.mids.map(m=>({mid:m})), force:true }); }catch{}
+  if(!vouPuxarOutra && SFU.puxa===S && ![...pares.values()].some(p=>p.telaSfu)){
     // ninguém mais pelo servidor: acerta os últimos bytes, fecha a conexão
     try{
       const agora = await bytesRecebidosDoSfu();
-      const bytes = Math.max(0, agora - SFU.bytesContados);
+      const bytes = SFU.bytesSobra + Math.max(0, agora - SFU.bytesContados); SFU.bytesSobra = 0;
       if(bytes>0) await sfuPedir('POST', '/pulso', { faixas:[t.video], bytes });
     }catch{}
     if(SFU.puxa===S){ SFU.puxa=null; try{ S.pc.close(); }catch{} }
@@ -5705,7 +6024,8 @@ async function soltarTelaDoSfu(par){
 }
 function desfazerTelaDoSfu(par){
   const t = par.telaSfu; if(!t) return;
-  par.telaSfu = null;
+  par.telaSfu = null; par.receptorSfu = null; par.folgaAplicada = null; par.antesTremor = null;
+  par.congAntes = null; par.largAntes = null; par.perdAntes = null;
   if(SFU.puxa) t.mids.forEach(m=>SFU.puxa.donos.delete(m));
   if(par.audioTela && par.audioTela.srcObject){
     try{ par.fonteTela && par.fonteTela.disconnect(); }catch{}
@@ -5731,11 +6051,11 @@ async function medirSfu(){
   if(SFU.pub){
     const pub = SFU.pub, rel = await pub.pc.getStats().catch(()=>null);
     if(rel && SFU.pub===pub){
-      let sv=null, svB=null, fonte=null, eco=null, par2=null; const cs=new Map();
+      let sv=null, svA=null, svB=null, fonte=null, eco=null, par2=null; const cs=new Map();
       rel.forEach(x=>{ if(x.type==='codec') cs.set(x.id, x.mimeType); });
       rel.forEach(x=>{
         if(x.type==='media-source' && x.kind==='video') fonte=x;
-        if(x.type==='outbound-rtp' && x.kind==='video'){ if(x.rid==='b') svB=x; else if(!sv || (x.frameWidth||0)>(sv.frameWidth||0)) sv=x; }
+        if(x.type==='outbound-rtp' && x.kind==='video'){ if(x.rid==='a') svA=x; if(x.rid==='b') svB=x; else if(!sv || (x.frameWidth||0)>(sv.frameWidth||0)) sv=x; }
         if(x.type==='remote-inbound-rtp' && x.kind==='video' && (!eco || (x.fractionLost||0)>(eco.fractionLost||0))) eco=x;
         if(x.type==='candidate-pair' && x.state==='succeeded' && x.nominated) par2=x;
       });
@@ -5747,6 +6067,10 @@ async function medirSfu(){
         fpsEnviado = Math.round(sv.framesPerSecond||0);
       }
       if(svB && ant && ant.svB){ const dt=(svB.timestamp-ant.svB.timestamp)/1000; if(dt>0) kbpsB=Math.round((svB.bytesSent-ant.svB.bytesSent)*8/dt/1000); }
+      // a camada inteira está mesmo saindo? (com a MINHA subida apertada o navegador a desliga, e aí não adianta o outro renovar)
+      const inteira = !!(svA && ant && ant.svA && (svA.framesEncoded||0) > (ant.svA.framesEncoded||0));
+      agora.svA = svA;
+      avisarComoEstaSubindo(pub, svA, inteira, fpsComprimido);
       SFU.statAntes = agora;
       const pf = SFU.parFalso;
       if(sv){
@@ -5756,7 +6080,7 @@ async function medirSfu(){
         pf.pacotesAntes=sv.packetsSent||0; pf.esperaAntes=sv.totalPacketSendDelay||0; pf.filaMs=(dPac>0&&dEsp>=0)?Math.round(dEsp/dPac*1000):0;
       }
       if(fpsEnviado>0){ (pf.historicoFps||(pf.historicoFps=[])).push(fpsEnviado); while(pf.historicoFps.length>30) pf.historicoFps.shift(); }
-      SFU.stat = { par:pf, sv, svB, fonte, kbps, kbpsB, fpsEnviado, fpsComprimido,
+      SFU.stat = { par:pf, sv, svB, inteira, fonte, kbps, kbpsB, fpsEnviado, fpsComprimido,
                    ms: par2 ? Math.round((par2.currentRoundTripTime||0)*1000) : 0,
                    perda: eco && eco.fractionLost!=null ? eco.fractionLost*100 : 0,
                    banda: par2 ? (par2.availableOutgoingBitrate||0) : 0,
@@ -5772,7 +6096,10 @@ async function medirSfu(){
     if(rel && SFU.puxa===S){
       const porMid = new Map(); const cs=new Map();
       rel.forEach(x=>{ if(x.type==='codec') cs.set(x.id, x.mimeType); });
-      rel.forEach(x=>{ if(x.type==='inbound-rtp' && x.kind==='video' && x.mid!=null) porMid.set(String(x.mid), x); });
+      rel.forEach(x=>{
+        if(x.type==='inbound-rtp' && x.kind==='video' && x.mid!=null) porMid.set(String(x.mid), x);
+        if(x.type==='candidate-pair' && x.state==='succeeded' && x.nominated) SFU.pingPuxa = Math.round((x.currentRoundTripTime||0)*1000);
+      });
       pares.forEach(par=>{
         const t = par.telaSfu;
         if(!t || !t.midVideo){ par.evSfu=null; return; }
@@ -5782,6 +6109,18 @@ async function medirSfu(){
       });
     }
   }
+}
+/* quem assiste não tem como saber se a imagem pequena que chega é o que eu
+   mando ou se o servidor rebaixou SÓ ele. Conto o tamanho e a taxa da
+   camada inteira, e ele compara. */
+function avisarComoEstaSubindo(pub, svA, inteira, fps){
+  const l = (svA && svA.frameWidth)||0, u = pub.avisado||{ para:new Set() };
+  const mudou = u.l!==l || u.inteira!==inteira || Math.abs((u.fps||0)-fps)>=8;
+  const hora = Date.now()-(u.quando||0) > 2000;
+  const novo = mudou && hora;
+  if(novo){ pub.avisado = { l, inteira, fps, quando:Date.now(), para:new Set() }; }
+  const A = pub.avisado; if(!A) return;
+  pares.forEach(p=>{ if(p.viaSfu==='sim' && !A.para.has(p.id) && canalDe(p)){ A.para.add(p.id); enviar(p,{t:'sfuInfo', video:pub.video, l:A.l, fps:A.fps, inteira:A.inteira}); } });
 }
 /* quantos bytes já chegaram do servidor (imagem + som), somando as faixas */
 async function bytesRecebidosDoSfu(){
@@ -5794,8 +6133,8 @@ async function pulsar(){
   const faixas = [...pares.values()].filter(p=>p.telaSfu).map(p=>p.telaSfu.video);
   if(!faixas.length) return pararPulso();
   const agora = await bytesRecebidosDoSfu();
-  const bytes = Math.max(0, agora - SFU.bytesContados);
-  SFU.bytesContados = agora;
+  const bytes = SFU.bytesSobra + Math.max(0, agora - SFU.bytesContados);
+  SFU.bytesContados = agora; SFU.bytesSobra = 0;
   const r = await sfuPedir('POST', '/pulso', { faixas, bytes });
   if(r && r.morto) throw Object.assign(new Error('teto do mês'), {morto:true});
   return r;
@@ -6098,7 +6437,12 @@ function degrauQueCabe(p, banda){
 
 async function ajustarQualidade(par, perda, apertado, banda, fpsAgora){
   if(!cfg.auto || !est.streamTela || !par.senderVideo) return;
+  if(par.viaSfu==='sim') return;          // a imagem dele vem do servidor: aqui não há o que ajustar
   const a = autoDe(par);
+  // "software sofrendo" era sentença perpétua: meio minuto sem reclamar, devolve o tamanho
+  if(par.decDeleFraco && !descompressorDesistiu(par.decDele) && Date.now()-(par.quandoSaude||0)>30000){
+    par.decDeleFraco=false; marcar('o descompressor dele parou de sofrer — tamanho de volta'); oferecerResgate(); await aplicarPerfilVideo(par);
+  }
   if(a.aquece++ < 8) return;              // os primeiros segundos não valem
 
   // média que anda devagar: uma leitura ruim isolada não muda nada
@@ -6185,7 +6529,7 @@ async function ajustarQualidade(par, perda, apertado, banda, fpsAgora){
     // Crescer de volta continua livre, sempre.
     const crescendo   = quer < a.degrauBanda;
     const apertaMesmo = apertado || perda > 1.5 ||
-                        ((Date.now()-(par.quandoSaude||0)) < 6000 && (par.saudeSeguida||0) >= 2);
+                        ((Date.now()-(par.quandoSaudeRede||0)) < 6000 && (par.saudeRedeSeguida||0) >= 2);
     if(quer!==a.degrauBanda && a.degrauFirme>=6 && passou>20000 && (crescendo || apertaMesmo)){
       // desfazendo uma subida recente? então a próxima tentativa espera o dobro
       if(!crescendo && a.quandoSubiu && Date.now()-a.quandoSubiu < 30000){
@@ -6342,7 +6686,7 @@ async function ajustarQualidade(par, perda, apertado, banda, fpsAgora){
   }
 
   // travando do lado dele conta como aperto, mesmo com a rede impecável aqui
-  const travandoLa = (Date.now()-(par.quandoSaude||0)) < 6000 && (par.saudeSeguida||0) >= 2;
+  const travandoLa = (Date.now()-(par.quandoSaudeRede||0)) < 6000 && (par.saudeRedeSeguida||0) >= 2;
   if(perda>4 || (apertado && perda>2) || travandoLa){ a.ruim++; a.bom=0; }
   else if(perda<0.7 && !apertado){ a.bom++; a.ruim=0; }
 
@@ -6353,8 +6697,8 @@ async function ajustarQualidade(par, perda, apertado, banda, fpsAgora){
   // descer é urgente (a imagem já está sofrendo), mas nunca mais de uma
   // vez a cada 4 s; subir é luxo, espera 12 s
   if(a.ruim>=3 && desdeAUltima>4000){
-    a.fator=Math.max(0.25, a.fator*0.7); a.ruim=0; mexeu=true;
-  }else if(a.bom>=15 && a.fator<1 && desdeAUltima>12000){
+    a.fator=Math.max(0.35, a.fator*0.7); a.ruim=0; mexeu=true;
+  }else if(a.bom>=8 && a.fator<1 && desdeAUltima>7000){
     a.fator=Math.min(1, a.fator*1.3); a.bom=0; mexeu=true;
   }
   if(!mexeu) return;
@@ -7327,6 +7671,8 @@ async function atualizarNumeros(){
   const relatorios = await Promise.all(gente.map(async par =>
     ({ par, rel: await par.pc.getStats().catch(()=>null) })));
   await medirSfu();
+  vigiarImagemDoSfu();
+  cuidarDoEsforcoNoSfu().catch(e=>console.warn('esforço',e));
 
   for(const {par, rel} of relatorios){
     if(!rel) continue;
@@ -7445,12 +7791,17 @@ async function atualizarNumeros(){
      * ------------------------------------------------------------------ */
     if(ev && canalDe(par)){
       const cong = ev.freezeCount||0, larg = ev.framesDropped||0;
-      const dCong = cong-(par.congAntes||0), dLarg = larg-(par.largAntes||0);
+      const dCong = par.congAntes==null ? 0 : cong-par.congAntes, dLarg = par.largAntes==null ? 0 : larg-par.largAntes;
       par.congAntes = cong; par.largAntes = larg;
+      const pa = par.perdAntes; par.perdAntes = { p:ev.packetsLost||0, r:ev.packetsReceived||0 };
+      let perdaAqui = 0;
+      if(pa){ const dp=Math.max(0,par.perdAntes.p-pa.p), dr=Math.max(0,par.perdAntes.r-pa.r); perdaAqui = dp+dr ? dp/(dp+dr)*100 : 0; }
+      par.perdaMedia = (par.perdaMedia||0)*0.7 + perdaAqui*0.3;
       if((dCong>0 || dLarg>3) && Date.now()-(par.avisouSaude||0) > 3000){
         par.avisouSaude = Date.now();
-        enviar(par, {t:'saude', v:{ c:dCong, l:dLarg }});
+        enviar(par, {t:'saude', v:{ c:dCong, l:dLarg, p:+Math.max(perdaAqui,par.perdaMedia).toFixed(1) }});
       }
+      vigiarImagemDireta(par, par.perdaMedia);
 
       /* Quem manda não tem como ver o descompressor de quem recebe.
          Então quem recebe avisa — uma vez só, quando muda. */
