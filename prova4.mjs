@@ -3251,7 +3251,7 @@ async function principal() {
     /* ============ 75. o combo do controle muta na BORDA, não o tempo todo ============ */
     console.log('\n=== 75. Segurar o combo do controle muta uma vez só, não a cada quadro? ===');
     const controle = await A.evaluate(async () => {
-      const proximoQuadro = () => new Promise(r => requestAnimationFrame(r));
+      const proximoQuadro = () => new Promise(r => setTimeout(r, 60));   // o laço do controle é de 100 ms
       const eraGetGamepads = navigator.getGamepads;
       const eraCombo = est.comboMudoAntes;
       const eraAlternar = window.alternarMudo;
@@ -3267,6 +3267,7 @@ async function principal() {
       };
 
       navigator.getGamepads = () => [fakeGamepad(false, false)];
+      window.dispatchEvent(new Event('gamepadconnected'));       // o laço só existe com controle ligado
       await proximoQuadro(); await proximoQuadro(); await proximoQuadro();
       const semNada = chamadas;
 
@@ -3284,6 +3285,7 @@ async function principal() {
       const segundaBorda = chamadas;
 
       navigator.getGamepads = eraGetGamepads; window.alternarMudo = eraAlternar;
+      window.dispatchEvent(new Event('gamepaddisconnected'));
       est.comboMudoAntes = eraCombo;
       return { semNada, primeiraBorda, segurando, segundaBorda };
     });
